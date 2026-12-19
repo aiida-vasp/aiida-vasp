@@ -608,7 +608,7 @@ class VaspBandsWorkChain(WorkChain, WithBuilderUpdater, ProtocolMixin):
                 dos_input = AttributeDict(
                     {
                         'parameters': orm.Dict(dict={'charge': {'constant_charge': True}}),
-                        'settings': {'parser_settings': {'include_node': ['dos']}},
+                        'settings': orm.Dict(dict={'parser_settings': {'include_node': ['dos']}}),
                     }
                 )
             if 'kpoints' not in dos_input and 'kpoints_spacing' not in dos_input:
@@ -620,7 +620,7 @@ class VaspBandsWorkChain(WorkChain, WithBuilderUpdater, ProtocolMixin):
 
             # Special treatment - combine the parameters
             parameters = inputs.parameters.get_dict()
-            dos_parameters = dos_input.parameters.get_dict()
+            dos_parameters = dos_input.parameters.get_dict() if 'parameters' in dos_input else {}
             update_nested_dict(parameters, dos_parameters)
 
             # Ensure we start from constant charge
@@ -633,16 +633,21 @@ class VaspBandsWorkChain(WorkChain, WithBuilderUpdater, ProtocolMixin):
             inputs.update(dos_input)
             inputs.parameters = orm.Dict(dict=parameters)
 
-            if 'dos' not in self.inputs:
-                # kindly add `add_dos` if the `dos` input namespace is not
-                # explicitly defined.
-                settings = inputs.get('settings')
-                essential = {'parser_settings': {'include_node': ['dos', 'bands']}}
-
-                if settings is None:
-                    inputs.settings = orm.Dict(dict=essential)
-                else:
-                    inputs.settings = update_nested_dict_node(settings, essential, extend_list=True)
+            # Ensure that `dos` output is always requested when DOS calculation runs
+            required_nodes = ('dos', 'bands') if 'dos' not in self.inputs else ('dos',)
+            settings = inputs.get('settings')
+            if settings is None:
+                inputs.settings = orm.Dict(dict={'parser_settings': {'include_node': list(required_nodes)}})
+            else:
+                settings_dict = settings.get_dict() if isinstance(settings, orm.Dict) else dict(settings)
+                parser_settings = dict(settings_dict.get('parser_settings', {}))
+                include_node = list(parser_settings.get('include_node', []))
+                missing_nodes = [node for node in required_nodes if node not in include_node]
+                if missing_nodes or not isinstance(settings, orm.Dict):
+                    include_node.extend(missing_nodes)
+                    parser_settings['include_node'] = include_node
+                    settings_dict['parser_settings'] = parser_settings
+                    inputs.settings = orm.Dict(dict=settings_dict)
 
             # Set the label
             inputs.metadata.label = self.get_appended_label('DOS')
