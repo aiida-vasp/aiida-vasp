@@ -1,7 +1,10 @@
 import numpy as np
 import pytest
+from aiida import orm
 from aiida.common.extendeddicts import AttributeDict
+from ase.build import bulk
 
+import aiida_vasp.workchains.v2.bands as bands_mod
 from aiida_vasp.utils.workchains import site_magnetization_to_magmom
 from aiida_vasp.workchains.v2.bands import (
     _group_magmoms_for_symmetry,
@@ -117,3 +120,56 @@ def test_requires_vasp_kpoints_for_soc():
     assert _requires_vasp_kpoints_for_soc({'lsorbit': True}) is True
     assert _requires_vasp_kpoints_for_soc({'lsorbit': True, 'isym': 0}) is False
     assert _requires_vasp_kpoints_for_soc({'lnoncollinear': True}) is False
+
+
+@pytest.mark.parametrize(
+    ('dos_inputs', 'expected_nodes'),
+    [
+        ({}, ['dos', 'bands']),
+        ({'kpoints_spacing': 0.2}, ['dos']),
+        (
+            {'settings': {'parser_settings': {'include_node': ['projectors']}}},
+            ['projectors', 'dos'],
+        ),
+    ],
+)
+def test_vasp_bands_run_dos_enforces_dos_include_node(aiida_profile_clean, monkeypatch, dos_inputs, expected_nodes):
+    """``VaspBandsWorkChain.run_bands_dos`` always requests the ``dos`` output node."""
+    structure = orm.StructureData(ase=bulk('Si', 'diamond', 5.43))
+    submitted = []
+
+    workchain = object.__new__(bands_mod.VaspBandsWorkChain)
+    ctx_inputs = {
+        'band_settings': {'only_dos': True, 'run_dos': True, 'dos_kpoints_distance': 0.2},
+        'scf': {'parameters': orm.Dict(dict={'incar': {'encut': 300}}), 'metadata': AttributeDict()},
+    }
+    if dos_inputs:
+        dos_ns = AttributeDict(dos_inputs)
+        if 'settings' in dos_ns:
+            dos_ns['settings'] = orm.Dict(dict=dos_ns['settings'])
+        ctx_inputs['dos'] = dos_ns
+
+    object.__setattr__(workchain, '_parsed_inputs', AttributeDict(ctx_inputs))
+    object.__setattr__(
+        workchain,
+        '_context',
+        AttributeDict({'current_structure': structure, 'restart_folder': 'fake_remote', 'chgcar': None}),
+    )
+    workchain.report = lambda *args, **kwargs: None
+    workchain.get_appended_label = lambda suffix: suffix
+    workchain.to_context = lambda **kwargs: kwargs
+    workchain.submit = lambda cls, **kw: submitted.append(kw) or f'mock_node_{len(submitted)}'
+
+    def _exposed_inputs(cls, namespace):
+        if namespace == 'scf':
+            return AttributeDict({'parameters': orm.Dict(dict={'incar': {'encut': 300}}), 'metadata': AttributeDict()})
+        return AttributeDict(ctx_inputs.get(namespace, {}))
+
+    workchain.exposed_inputs = _exposed_inputs
+    monkeypatch.setattr(bands_mod, 'WorkflowFactory', lambda _name: object)
+
+    workchain.run_bands_dos()
+
+    assert len(submitted) == 1
+    settings_dict = submitted[0]['settings'].get_dict()
+    assert settings_dict['parser_settings']['include_node'] == expected_nodes
